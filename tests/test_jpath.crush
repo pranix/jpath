@@ -1,0 +1,127 @@
+import jpath { jpath_query, jpath_render }
+import crush_test { suite_new, suite_test, suite_covers, suite_run, assert_eq, assert_true }
+
+fn sample_doc() {
+    return json.parse('{"name": "demo", "count": 3, "ratio": 1.5, "flag": true, "nothing": null, "tags": ["a", "b"], "nested": {"x": 1}, "versions": [{"version": "0.1.0", "tag": "v0.1.0"}, {"version": "0.2.0", "tag": "v0.2.0"}]}')
+}
+
+fn main() {
+    let s = suite_new("jpath.crush", "tests/test_jpath.crush")
+    suite_covers(s, "jpath_query")
+    suite_covers(s, "jpath_render")
+
+    suite_test(s, "query: scalar string", || {
+        let r = jpath_query(sample_doc(), "name")
+        assert_true(r.ok, "name lookup ok")
+        assert_eq(r.value, "demo", "name value")
+    })
+
+    suite_test(s, "query: scalar int, float, bool, null", || {
+        let c = jpath_query(sample_doc(), "count")
+        assert_true(c.ok, "count lookup ok")
+        assert_eq(c.value, 3, "count value")
+        let f = jpath_query(sample_doc(), "ratio")
+        assert_true(f.ok, "ratio lookup ok")
+        assert_eq(f.value, 1.5, "ratio value")
+        let b = jpath_query(sample_doc(), "flag")
+        assert_true(b.ok, "flag lookup ok")
+        assert_eq(b.value, true, "flag value")
+        let n = jpath_query(sample_doc(), "nothing")
+        assert_true(n.ok, "nothing lookup ok")
+        assert_true(n.value == null, "nothing is null")
+    })
+
+    suite_test(s, "query: nested object", || {
+        let r = jpath_query(sample_doc(), "nested.x")
+        assert_true(r.ok, "nested.x lookup ok")
+        assert_eq(r.value, 1, "nested.x value")
+        let t = jpath_query(sample_doc(), "nested")
+        assert_true(t.ok, "nested lookup ok")
+        assert_eq(conv.type_of(t.value), "map", "nested is a map")
+        assert_eq(jpath_render(t.value), "{\"x\":1}", "nested renders as compact JSON")
+    })
+
+    suite_test(s, "query: array index", || {
+        let v0 = jpath_query(sample_doc(), "versions.0.version")
+        assert_true(v0.ok, "versions.0.version lookup ok")
+        assert_eq(v0.value, "0.1.0", "first version")
+        let v1 = jpath_query(sample_doc(), "versions.1.version")
+        assert_true(v1.ok, "versions.1.version lookup ok")
+        assert_eq(v1.value, "0.2.0", "second version")
+        let tag = jpath_query(sample_doc(), "tags.1")
+        assert_true(tag.ok, "tags.1 lookup ok")
+        assert_eq(tag.value, "b", "second tag")
+    })
+
+    suite_test(s, "query: array render", || {
+        let t = jpath_query(sample_doc(), "tags")
+        assert_true(t.ok, "tags lookup ok")
+        assert_eq(conv.type_of(t.value), "array", "tags is an array")
+        assert_eq(jpath_render(t.value), "[\"a\",\"b\"]", "tags render as compact JSON")
+        let v = jpath_query(sample_doc(), "versions")
+        assert_true(v.ok, "versions lookup ok")
+        assert_eq(jpath_render(v.value), "[{\"version\":\"0.1.0\",\"tag\":\"v0.1.0\"},{\"version\":\"0.2.0\",\"tag\":\"v0.2.0\"}]", "versions render as compact JSON")
+    })
+
+    suite_test(s, "query: missing key is an error", || {
+        let r = jpath_query(sample_doc(), "capsule.nope")
+        assert_true(r.ok == false, "missing key not ok")
+        assert_eq(r.error, "missing key: capsule.nope", "missing key message")
+    })
+
+    suite_test(s, "query: non-numeric segment on an array is an error", || {
+        let r = jpath_query(sample_doc(), "versions.x")
+        assert_true(r.ok == false, "non-numeric segment not ok")
+        assert_eq(r.error, "not an index: x", "not an index message")
+    })
+
+    suite_test(s, "query: out-of-bounds index is an error", || {
+        let r = jpath_query(sample_doc(), "versions.5")
+        assert_true(r.ok == false, "out-of-bounds not ok")
+        assert_eq(r.error, "index out of bounds: 5", "out-of-bounds message")
+    })
+
+    suite_test(s, "query: navigating into a scalar is an error", || {
+        let r = jpath_query(sample_doc(), "name.first")
+        assert_true(r.ok == false, "scalar navigation not ok")
+        assert_eq(r.error, "cannot navigate into string at first", "scalar navigation message")
+    })
+
+    suite_test(s, "query: empty path returns the whole document", || {
+        let r = jpath_query(sample_doc(), "")
+        assert_true(r.ok, "whole doc ok")
+        assert_eq(conv.type_of(r.value), "map", "whole doc is a map")
+    })
+
+    suite_test(s, "query: top-level array", || {
+        let doc = json.parse("[1, 2, 3]")
+        let r = jpath_query(doc, "1")
+        assert_true(r.ok, "top-level array index ok")
+        assert_eq(r.value, 2, "second element")
+        let whole = jpath_query(doc, "")
+        assert_true(whole.ok, "top-level whole doc ok")
+        assert_eq(jpath_render(whole.value), "[1,2,3]", "top-level array renders")
+    })
+
+    suite_test(s, "query: numeric segment on a map is a key, not an index", || {
+        let doc = json.parse('{"0": "zero"}')
+        let r = jpath_query(doc, "0")
+        assert_true(r.ok, "numeric map key ok")
+        assert_eq(r.value, "zero", "numeric map key value")
+    })
+
+    suite_test(s, "render: scalars", || {
+        assert_eq(jpath_render("hi"), "hi", "string renders bare")
+        assert_eq(jpath_render(3), "3", "int renders via to_str")
+        assert_eq(jpath_render(true), "true", "bool renders via to_str")
+        assert_eq(jpath_render(1.5), "1.5", "float renders via to_str")
+        assert_eq(jpath_render(null), "null", "null renders as null")
+    })
+
+    suite_test(s, "render: empty object and array", || {
+        assert_eq(jpath_render(json.parse("{}")), "{}", "empty object")
+        assert_eq(jpath_render(json.parse("[]")), "[]", "empty array")
+    })
+
+    suite_run(s, "jpath", "")
+}

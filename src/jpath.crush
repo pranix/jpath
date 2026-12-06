@@ -1,0 +1,158 @@
+// jpath.crush — print a value from a JSON file by dotted path.
+//
+// Usage:
+//   jpath <file.json> [dotted.path]
+//   jpath data.json name                 print one value
+//   jpath data.json versions.0.version   array indexing works
+//   jpath data.json                      print the whole document
+//   jpath --help                         this message
+//
+// Behavior: the path is dotted segments. On a map a segment is a key; on
+// an array a segment must be all digits and is an index. Scalars print
+// bare (strings as-is, numbers and bools and null via conv.to_str).
+// Maps and arrays print via json.stringify (one line, compact JSON).
+// Missing file, missing key, a non-numeric segment on an array, an
+// out-of-bounds index, or navigating into a scalar prints
+// `jpath: error: ...` and exits 1 — loud failure, never silent.
+//
+// Capabilities needed (see `crush-run caps`):
+//   --fs: fs.exists, fs.read
+//   io.print is ambient. json.parse / json.stringify are ambient stdlib.
+// Note: invalid JSON is fatal at json.parse — try/catch does not catch
+// it, so the parser's own [runtime] error prints and the process exits
+// 1. That is the invalid-JSON behavior; it is not wrapped.
+// Note: errors print to stdout (0.13.0 has no stderr print); the
+// non-zero exit is what marks a failure.
+
+fn ok_res(val) {
+    return {"ok": true, "value": val, "error": ""}
+}
+
+fn err_res(msg) {
+    return {"ok": false, "value": null, "error": msg}
+}
+
+// True iff map m has key. Indexing a missing key throws, so scan the
+// keys (the toml lib's map_has pattern) instead of try/catch.
+fn has_key(m, key) {
+    let ks = collections.keys(m)
+    let i = 0
+    while i < len(ks) {
+        if ks[i] == key {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// True iff s is a non-empty run of ASCII digits.
+fn is_digits(s) {
+    if len(s) == 0 {
+        return false
+    }
+    let i = 0
+    while i < len(s) {
+        let c = str.char_at(s, i)
+        if c < "0" || c > "9" {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Navigate a parsed JSON value by dotted path ("" = the whole document).
+// Returns {ok, value, error}.
+pub fn jpath_query(doc, path) {
+    if path == "" {
+        return ok_res(doc)
+    }
+    let parts = str.split(path, ".")
+    let cur = doc
+    let i = 0
+    while i < len(parts) {
+        let seg = parts[i]
+        let t = conv.type_of(cur)
+        if t == "map" {
+            if has_key(cur, seg) == false {
+                return err_res("missing key: " + path)
+            }
+            cur = cur[seg]
+        } else if t == "array" {
+            if is_digits(seg) == false {
+                return err_res("not an index: " + seg)
+            }
+            let idx = conv.to_int(seg)
+            if idx < 0 || idx >= len(cur) {
+                return err_res("index out of bounds: " + seg)
+            }
+            cur = cur[idx]
+        } else {
+            return err_res("cannot navigate into " + t + " at " + seg)
+        }
+        i = i + 1
+    }
+    return ok_res(cur)
+}
+
+// Render a looked-up value to its one output line: scalars bare via
+// conv.to_str, maps and arrays as compact JSON via json.stringify.
+pub fn jpath_render(value) {
+    let t = conv.type_of(value)
+    if t == "map" || t == "array" {
+        return json.stringify(value)
+    }
+    return conv.to_str(value)
+}
+
+fn print_usage() {
+    io.print("usage: jpath <file.json> [dotted.path]")
+    io.print("  jpath data.json name                  print one value")
+    io.print("  jpath data.json versions.0.version    array indexing works")
+    io.print("  jpath data.json                       print the whole document")
+    io.print("  jpath --help                          this message")
+    return 0
+}
+
+fn main() {
+    let args = sys.args()
+    if len(args) == 0 {
+        io.print("jpath: error: missing <file.json>")
+        print_usage()
+        sys.exit(1)
+    }
+    if args[0] == "--help" {
+        print_usage()
+        sys.exit(0)
+    }
+    if str.starts_with(args[0], "-") {
+        io.print("jpath: error: unknown option: " + args[0])
+        print_usage()
+        sys.exit(1)
+    }
+    if len(args) > 2 {
+        io.print("jpath: error: too many arguments")
+        print_usage()
+        sys.exit(1)
+    }
+    let file = args[0]
+    let path = ""
+    if len(args) == 2 {
+        path = args[1]
+    }
+    // Note: fs.exists returns 1/0 (int), not a bool — `== false`
+    // never matches it. Use `!` for the existence guard.
+    if !fs.exists(file) {
+        io.print("jpath: error: no such file: " + file)
+        sys.exit(1)
+    }
+    let doc = json.parse(fs.read(file))
+    let res = jpath_query(doc, path)
+    if res.ok == false {
+        io.print("jpath: error: " + res.error)
+        sys.exit(1)
+    }
+    io.print(jpath_render(res.value))
+    return 0
+}

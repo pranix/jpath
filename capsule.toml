@@ -1,0 +1,11 @@
+[capsule]
+name        = "jpath"
+version     = "0.1.0"
+description = "Print a value from a JSON file by dotted path, with array indexing (the JSON sibling of tq): scalars bare, objects and arrays as compact JSON."
+entry       = "src/jpath.crush"
+language    = "crush"
+category    = "cli"
+
+[capabilities]
+required = ["fs.exists", "fs.read"]
+optional = []
