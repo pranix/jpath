@@ -1,26 +1,40 @@
-// jpath.crush — print a value from a JSON file by dotted path.
+// jpath.crush — print a value from JSON by dotted path.
 //
 // Usage:
-//   jpath <file.json> [dotted.path]
-//   jpath data.json name                 print one value
-//   jpath data.json versions.0.version   array indexing works
-//   jpath data.json                      print the whole document
+//   jpath <file.json> [dotted.path]      file in
+//   jpath - [dotted.path]                stdin in
+//   jpath [dotted.path]                  stdin in (no file arg)
+//   jpath data.json .items[0].name       bracket path
+//   jpath data.json versions.0.version   numeric segments still work
+//   jpath data.json name --raw           plain string, no quotes
+//   jpath data.json tags --lines         one array element per line
 //   jpath --help                         this message
 //
-// Behavior: the path is dotted segments. On a map a segment is a key; on
-// an array a segment must be all digits and is an index. Scalars print
-// bare (strings as-is, numbers and bools and null via conv.to_str).
-// Maps and arrays print via json.stringify (one line, compact JSON).
-// Missing file, missing key, a non-numeric segment on an array, an
-// out-of-bounds index, or navigating into a scalar prints
-// `jpath: error: ...` and exits 1 — loud failure, never silent.
+// Behavior: the path is dotted segments. A leading dot is allowed
+// (`.items[0].name`), and segments may carry bracket indexes
+// (`items[0]`, bare `[0]`, `a[0][1]`). The v1 numeric-segment form
+// (`versions.0.version`) still works — brackets are a superset.
+// On a map a segment is a key; on an array a segment must be all
+// digits and is an index. Default output is JSON: strings are
+// JSON-quoted, objects and arrays print as compact JSON via
+// json.stringify. --raw prints string values bare (v1 behavior);
+// --lines prints arrays one element per line, each element
+// JSON-rendered (bare if --raw is also given). Missing file, missing
+// key, a bad path, a non-numeric segment on an array, an out-of-bounds
+// index, or navigating into a scalar prints `jpath: error: ...` and
+// exits 1 — loud failure, never silent. Empty stdin is an error.
 //
 // Capabilities needed (see `crush-run caps`):
 //   --fs: fs.exists, fs.read
-//   io.print is ambient. json.parse / json.stringify are ambient stdlib.
+//   io.print / io.read_line are ambient. json.parse / json.stringify
+//   are ambient stdlib.
 // Note: invalid JSON is fatal at json.parse — try/catch does not catch
 // it, so the parser's own [runtime] error prints and the process exits
 // 1. That is the invalid-JSON behavior; it is not wrapped.
+// Note: crush-run enforces capabilities statically — the program
+// references fs.* for file mode, so stdin mode still needs --fs
+// granted at launch even though it never calls fs.*. A zero-cap
+// stdin-only build would need a separate binary.
 // Note: errors print to stdout (0.13.0 has no stderr print); the
 // non-zero exit is what marks a failure.
 
@@ -62,17 +76,103 @@ fn is_digits(s) {
     return true
 }
 
-// Navigate a parsed JSON value by dotted path ("" = the whole document).
-// Returns {ok, value, error}.
-pub fn jpath_query(doc, path) {
-    if path == "" {
-        return ok_res(doc)
+// Parse one dot-segment, which may carry bracket indexes: "items[0]"
+// -> ["items", "0"]; "[0]" -> ["0"]; "a[0][1]" -> ["a", "0", "1"].
+// Bracket contents must be digits; after a ] the next char must be [
+// or the end of the segment. Returns {ok, segments, error}.
+fn parse_part(part, path) {
+    let segs = []
+    let cur = ""
+    let just_closed = false
+    let i = 0
+    while i < len(part) {
+        let c = str.char_at(part, i)
+        if c == "[" {
+            if cur != "" {
+                segs.push(cur)
+                cur = ""
+            }
+            just_closed = false
+            let j = i + 1
+            let digits = ""
+            while j < len(part) {
+                let d = str.char_at(part, j)
+                if d < "0" || d > "9" {
+                    break
+                }
+                digits = digits + d
+                j = j + 1
+            }
+            if len(digits) == 0 {
+                return err_res("expected an index in brackets: " + path)
+            }
+            if j >= len(part) || str.char_at(part, j) != "]" {
+                return err_res("expected ] after index in path: " + path)
+            }
+            segs.push(digits)
+            just_closed = true
+            i = j + 1
+        } else if c == "]" {
+            return err_res("unexpected ] in path: " + path)
+        } else {
+            if just_closed {
+                return err_res("expected . or [ after ] in path: " + path)
+            }
+            cur = cur + c
+            i = i + 1
+        }
+    }
+    if cur != "" {
+        segs.push(cur)
+    }
+    return ok_res(segs)
+}
+
+// Parse a full path into segments. "" and "." are the whole document;
+// a leading dot is allowed and dropped; "a..b" and a trailing dot are
+// errors. Returns {ok, segments, error}.
+pub fn jpath_parse_path(path) {
+    if path == "" || path == "." {
+        return ok_res([])
     }
     let parts = str.split(path, ".")
+    let start = 0
+    if parts[0] == "" {
+        start = 1
+    }
+    let segs = []
+    let i = start
+    while i < len(parts) {
+        let part = parts[i]
+        if part == "" {
+            return err_res("empty segment in path: " + path)
+        }
+        let r = parse_part(part, path)
+        if r.ok == false {
+            return r
+        }
+        let j = 0
+        while j < len(r.value) {
+            segs.push(r.value[j])
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return ok_res(segs)
+}
+
+// Navigate a parsed JSON value by path ("" = the whole document).
+// Returns {ok, value, error}.
+pub fn jpath_query(doc, path) {
+    let parsed = jpath_parse_path(path)
+    if parsed.ok == false {
+        return parsed
+    }
+    let segs = parsed.value
     let cur = doc
     let i = 0
-    while i < len(parts) {
-        let seg = parts[i]
+    while i < len(segs) {
+        let seg = segs[i]
         let t = conv.type_of(cur)
         if t == "map" {
             if has_key(cur, seg) == false {
@@ -96,63 +196,165 @@ pub fn jpath_query(doc, path) {
     return ok_res(cur)
 }
 
-// Render a looked-up value to its one output line: scalars bare via
-// conv.to_str, maps and arrays as compact JSON via json.stringify.
+// Default render: everything as JSON via json.stringify — strings
+// quoted, maps and arrays compact.
 pub fn jpath_render(value) {
-    let t = conv.type_of(value)
-    if t == "map" || t == "array" {
-        return json.stringify(value)
+    return json.stringify(value)
+}
+
+// Raw render: string values bare, everything else as JSON.
+pub fn jpath_render_raw(value) {
+    if conv.type_of(value) == "string" {
+        return value
     }
-    return conv.to_str(value)
+    return json.stringify(value)
+}
+
+// Lines render: arrays become one rendered element per line; anything
+// else is a single line. raw picks the raw renderer for strings.
+// Returns an array of output lines (empty array for an empty array).
+pub fn jpath_lines(value, raw) {
+    let out = []
+    if conv.type_of(value) == "array" {
+        let i = 0
+        while i < len(value) {
+            if raw {
+                out.push(jpath_render_raw(value[i]))
+            } else {
+                out.push(jpath_render(value[i]))
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if raw {
+        out.push(jpath_render_raw(value))
+    } else {
+        out.push(jpath_render(value))
+    }
+    return out
+}
+
+// Read all of stdin, one line at a time (io.read_line returns null at
+// EOF), and join the lines with newlines. Empty stdin is an error.
+// Returns {ok, text, error}.
+fn read_stdin() {
+    let lines = []
+    let n = 0
+    let line = io.read_line()
+    while line != null {
+        lines.push(line)
+        n = n + 1
+        line = io.read_line()
+    }
+    if n == 0 {
+        return err_res("empty input")
+    }
+    let text = ""
+    let i = 0
+    while i < len(lines) {
+        text = text + lines[i] + str.chr(10)
+        i = i + 1
+    }
+    return ok_res(text)
 }
 
 fn print_usage() {
-    io.print("usage: jpath <file.json> [dotted.path]")
-    io.print("  jpath data.json name                  print one value")
-    io.print("  jpath data.json versions.0.version    array indexing works")
-    io.print("  jpath data.json                       print the whole document")
-    io.print("  jpath --help                          this message")
+    io.print("usage: jpath <file.json> [dotted.path] | jpath - [dotted.path] | jpath [dotted.path]")
+    io.print("  jpath data.json .items[0].name      bracket path")
+    io.print("  jpath data.json versions.0.version  numeric segments still work")
+    io.print("  jpath data.json name --raw          plain string, no quotes")
+    io.print("  jpath data.json tags --lines        one array element per line")
+    io.print("  echo '{\"a\": 1}' | jpath - a        stdin in")
+    io.print("  jpath --help                        this message")
     return 0
 }
 
 fn main() {
     let args = sys.args()
-    if len(args) == 0 {
-        io.print("jpath: error: missing <file.json>")
-        print_usage()
-        sys.exit(1)
+    let raw = false
+    let lines_flag = false
+    let pos = []
+    let i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--raw" {
+            raw = true
+        } else if a == "--lines" {
+            lines_flag = true
+        } else if a == "--help" {
+            print_usage()
+            sys.exit(0)
+        } else if str.starts_with(a, "-") {
+            if a == "-" {
+                pos.push(a)
+            } else {
+                io.print("jpath: error: unknown option: " + a)
+                print_usage()
+                sys.exit(1)
+            }
+        } else {
+            pos.push(a)
+        }
+        i = i + 1
     }
-    if args[0] == "--help" {
-        print_usage()
-        sys.exit(0)
-    }
-    if str.starts_with(args[0], "-") {
-        io.print("jpath: error: unknown option: " + args[0])
-        print_usage()
-        sys.exit(1)
-    }
-    if len(args) > 2 {
+    if len(pos) > 2 {
         io.print("jpath: error: too many arguments")
         print_usage()
         sys.exit(1)
     }
-    let file = args[0]
+    let file = ""
     let path = ""
-    if len(args) == 2 {
-        path = args[1]
+    let use_stdin = false
+    if len(pos) == 0 {
+        use_stdin = true
+    } else if len(pos) == 1 {
+        if pos[0] == "-" {
+            use_stdin = true
+        } else {
+            file = pos[0]
+        }
+    } else {
+        file = pos[0]
+        path = pos[1]
+        if file == "-" {
+            use_stdin = true
+        }
     }
-    // Note: fs.exists returns 1/0 (int), not a bool — `== false`
-    // never matches it. Use `!` for the existence guard.
-    if !fs.exists(file) {
-        io.print("jpath: error: no such file: " + file)
-        sys.exit(1)
+    let text = ""
+    if use_stdin {
+        let r = read_stdin()
+        if r.ok == false {
+            io.print("jpath: error: " + r.error)
+            sys.exit(1)
+        }
+        text = r.value
+    } else {
+        // Note: fs.exists returns 1/0 (int), not a bool — `== false`
+        // never matches it. Use `!` for the existence guard.
+        if !fs.exists(file) {
+            io.print("jpath: error: no such file: " + file)
+            sys.exit(1)
+        }
+        text = fs.read(file)
     }
-    let doc = json.parse(fs.read(file))
+    let doc = json.parse(text)
     let res = jpath_query(doc, path)
     if res.ok == false {
         io.print("jpath: error: " + res.error)
         sys.exit(1)
     }
-    io.print(jpath_render(res.value))
+    if lines_flag {
+        let out = jpath_lines(res.value, raw)
+        let k = 0
+        while k < len(out) {
+            io.print(out[k])
+            k = k + 1
+        }
+    } else if raw {
+        io.print(jpath_render_raw(res.value))
+    } else {
+        io.print(jpath_render(res.value))
+    }
     return 0
 }

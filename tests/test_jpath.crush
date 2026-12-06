@@ -1,14 +1,31 @@
-import jpath { jpath_query, jpath_render }
+import jpath { jpath_query, jpath_render, jpath_render_raw, jpath_lines, jpath_parse_path }
 import crush_test { suite_new, suite_test, suite_covers, suite_run, assert_eq, assert_true }
 
 fn sample_doc() {
     return json.parse('{"name": "demo", "count": 3, "ratio": 1.5, "flag": true, "nothing": null, "tags": ["a", "b"], "nested": {"x": 1}, "versions": [{"version": "0.1.0", "tag": "v0.1.0"}, {"version": "0.2.0", "tag": "v0.2.0"}]}')
 }
 
+fn items_doc() {
+    return json.parse('{"count": 2, "empty": [], "items": [{"n": 1, "name": "alpha"}, {"n": 2, "name": "beta"}], "matrix": [[1, 2], [3, 4]]}')
+}
+
+fn assert_segments(segs, want, label) {
+    assert_eq(len(segs), len(want), label + " length")
+    let i = 0
+    while i < len(want) {
+        assert_eq(segs[i], want[i], label + " segment")
+        i = i + 1
+    }
+    return 0
+}
+
 fn main() {
     let s = suite_new("jpath.crush", "tests/test_jpath.crush")
     suite_covers(s, "jpath_query")
     suite_covers(s, "jpath_render")
+    suite_covers(s, "jpath_render_raw")
+    suite_covers(s, "jpath_lines")
+    suite_covers(s, "jpath_parse_path")
 
     suite_test(s, "query: scalar string", || {
         let r = jpath_query(sample_doc(), "name")
@@ -110,17 +127,118 @@ fn main() {
         assert_eq(r.value, "zero", "numeric map key value")
     })
 
-    suite_test(s, "render: scalars", || {
-        assert_eq(jpath_render("hi"), "hi", "string renders bare")
-        assert_eq(jpath_render(3), "3", "int renders via to_str")
-        assert_eq(jpath_render(true), "true", "bool renders via to_str")
-        assert_eq(jpath_render(1.5), "1.5", "float renders via to_str")
-        assert_eq(jpath_render(null), "null", "null renders as null")
+    suite_test(s, "parse: leading dot and brackets", || {
+        let a = jpath_parse_path(".items[0].name")
+        assert_true(a.ok, ".items[0].name parses")
+        assert_segments(a.value, ["items", "0", "name"], ".items[0].name")
+        let b = jpath_parse_path("items[0]")
+        assert_true(b.ok, "items[0] parses")
+        assert_segments(b.value, ["items", "0"], "items[0]")
+        let c = jpath_parse_path("[0]")
+        assert_true(c.ok, "[0] parses")
+        assert_segments(c.value, ["0"], "[0]")
+        let d = jpath_parse_path("a[0][1]")
+        assert_true(d.ok, "a[0][1] parses")
+        assert_segments(d.value, ["a", "0", "1"], "a[0][1]")
+        let e = jpath_parse_path(".name")
+        assert_true(e.ok, ".name parses")
+        assert_segments(e.value, ["name"], ".name")
+        let f = jpath_parse_path("versions.0.version")
+        assert_true(f.ok, "v1 numeric form still parses")
+        assert_segments(f.value, ["versions", "0", "version"], "versions.0.version")
+        let g = jpath_parse_path(".")
+        assert_true(g.ok, "dot parses")
+        assert_eq(len(g.value), 0, "dot is the whole document")
+        let h = jpath_parse_path("")
+        assert_true(h.ok, "empty parses")
+        assert_eq(len(h.value), 0, "empty is the whole document")
+    })
+
+    suite_test(s, "parse: bad paths are errors", || {
+        let a = jpath_parse_path("items[]")
+        assert_true(a.ok == false, "empty brackets not ok")
+        assert_eq(a.error, "expected an index in brackets: items[]", "empty brackets message")
+        let b = jpath_parse_path("items[0")
+        assert_true(b.ok == false, "unclosed bracket not ok")
+        assert_eq(b.error, "expected ] after index in path: items[0", "unclosed bracket message")
+        let c = jpath_parse_path("items[x]")
+        assert_true(c.ok == false, "non-digit bracket not ok")
+        assert_eq(c.error, "expected an index in brackets: items[x]", "non-digit bracket message")
+        let d = jpath_parse_path("a..b")
+        assert_true(d.ok == false, "double dot not ok")
+        assert_eq(d.error, "empty segment in path: a..b", "double dot message")
+        let e = jpath_parse_path("a.")
+        assert_true(e.ok == false, "trailing dot not ok")
+        assert_eq(e.error, "empty segment in path: a.", "trailing dot message")
+        let f = jpath_parse_path("items[0]name")
+        assert_true(f.ok == false, "text after ] not ok")
+        assert_eq(f.error, "expected . or [ after ] in path: items[0]name", "text after ] message")
+        let g = jpath_parse_path("a]b")
+        assert_true(g.ok == false, "bare ] not ok")
+        assert_eq(g.error, "unexpected ] in path: a]b", "bare ] message")
+    })
+
+    suite_test(s, "query: bracket paths", || {
+        let d = items_doc()
+        let n0 = jpath_query(d, ".items[0].name")
+        assert_true(n0.ok, ".items[0].name ok")
+        assert_eq(n0.value, "alpha", "first item name")
+        let n1 = jpath_query(d, "items[1].name")
+        assert_true(n1.ok, "items[1].name ok")
+        assert_eq(n1.value, "beta", "second item name")
+        let m = jpath_query(d, "matrix[1][0]")
+        assert_true(m.ok, "matrix[1][0] ok")
+        assert_eq(m.value, 3, "matrix value")
+        let top = jpath_query(json.parse("[10, 20]"), "[1]")
+        assert_true(top.ok, "bare [1] ok")
+        assert_eq(top.value, 20, "bare index value")
+        let e = jpath_query(d, "items[5].name")
+        assert_true(e.ok == false, "bracket out of bounds not ok")
+        assert_eq(e.error, "index out of bounds: 5", "bracket out-of-bounds message")
+    })
+
+    suite_test(s, "render: default is JSON", || {
+        assert_eq(jpath_render("hi"), "\"hi\"", "string renders JSON-quoted")
+        assert_eq(jpath_render(3), "3", "int renders as JSON")
+        assert_eq(jpath_render(true), "true", "bool renders as JSON")
+        assert_eq(jpath_render(1.5), "1.5", "float renders as JSON")
+        assert_eq(jpath_render(null), "null", "null renders as JSON")
+    })
+
+    suite_test(s, "render: raw", || {
+        assert_eq(jpath_render_raw("hi"), "hi", "string renders bare with --raw")
+        assert_eq(jpath_render_raw(3), "3", "int renders as JSON with --raw")
+        assert_eq(jpath_render_raw(true), "true", "bool renders as JSON with --raw")
+        assert_eq(jpath_render_raw(null), "null", "null renders as JSON with --raw")
+        assert_eq(jpath_render_raw(json.parse("{\"x\":1}")), "{\"x\":1}", "map still renders as JSON with --raw")
+        assert_eq(jpath_render_raw(json.parse("[1,2]")), "[1,2]", "array still renders as JSON with --raw")
     })
 
     suite_test(s, "render: empty object and array", || {
         assert_eq(jpath_render(json.parse("{}")), "{}", "empty object")
         assert_eq(jpath_render(json.parse("[]")), "[]", "empty array")
+    })
+
+    suite_test(s, "render: lines", || {
+        let a = jpath_lines(json.parse("[\"a\", \"b\"]"), false)
+        assert_eq(len(a), 2, "two lines")
+        assert_eq(a[0], "\"a\"", "first line JSON")
+        assert_eq(a[1], "\"b\"", "second line JSON")
+        let b = jpath_lines(json.parse("[\"a\", \"b\"]"), true)
+        assert_eq(len(b), 2, "two raw lines")
+        assert_eq(b[0], "a", "first line raw")
+        assert_eq(b[1], "b", "second line raw")
+        let c = jpath_lines(json.parse("[1, {\"x\": 2}]"), false)
+        assert_eq(len(c), 2, "mixed lines")
+        assert_eq(c[0], "1", "int line")
+        assert_eq(c[1], "{\"x\":2}", "map line")
+        let d = jpath_lines(json.parse("[]"), false)
+        assert_eq(len(d), 0, "empty array is no lines")
+        let e = jpath_lines("x", false)
+        assert_eq(len(e), 1, "scalar is one line")
+        assert_eq(e[0], "\"x\"", "scalar line JSON")
+        let f = jpath_lines("x", true)
+        assert_eq(f[0], "x", "scalar line raw")
     })
 
     suite_run(s, "jpath", "")
